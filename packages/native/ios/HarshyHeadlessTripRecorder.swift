@@ -18,6 +18,15 @@ public final class HarshyHeadlessTripRecorder {
   public protocol Listener: AnyObject {
     func harshyRecorder(_ recorder: HarshyHeadlessTripRecorder, didStartAt startedAtMs: Int64, sensors: [String])
     func harshyRecorder(_ recorder: HarshyHeadlessTripRecorder, didPush push: HarshyAnalyzerPush)
+    /// A partial session to store, so a trip survives the process being killed before `stop()`. Sent on the
+    /// interval given by `checkpointIntervalMs` and for each `checkpoint(completion:)` call. Call `completion`
+    /// once the session is stored: it completes the `checkpoint(completion:)` call that asked for it. The
+    /// default implementation ignores the session and completes at once.
+    func harshyRecorder(
+      _ recorder: HarshyHeadlessTripRecorder,
+      didCheckpoint session: HarshySessionExport,
+      completion: @escaping () -> Void
+    )
     /// The finalized session, after `stop()` or after a failure.
     func harshyRecorder(_ recorder: HarshyHeadlessTripRecorder, didFinalize session: HarshySessionExport)
     /// A failure in Core Motion. Recording stops and the session is finalized.
@@ -34,6 +43,7 @@ public final class HarshyHeadlessTripRecorder {
   private let device: HarshyDeviceInfo
   private let trigger: String
   private let maxImuSamples: Int?
+  private let checkpointIntervalMs: Int64?
   private let clock: HarshyClock
   // One clamped copy drives the sampling rate, the throttle and the exported settings, so they always agree.
   private let capture: HarshyNativeStartOptions
@@ -56,6 +66,7 @@ public final class HarshyHeadlessTripRecorder {
   /// Set by `shutdown()`; after it nothing reaches the analyzer or listener.
   private var finished = false
   private var lastImuMs: Int64?
+  private var lastCheckpointMs: Int64?
 
   public init(
     sessionId: String,
@@ -66,6 +77,9 @@ public final class HarshyHeadlessTripRecorder {
     trigger: String = "manual",
     /// IMU ring size passed to `HarshyTripAnalyzer`; keep it small when raw IMU is not exported.
     maxImuSamples: Int? = nil,
+    /// Sends `didCheckpoint` on the first sample, then on the first sample at least this long after the last
+    /// checkpoint (at least 1 s). Nil, the default, sends checkpoints only when `checkpoint(completion:)` asks.
+    checkpointIntervalMs: Int64? = nil,
     clock: HarshyClock = .monotonic(),
     /// Nil gives GPS and no IMU, which is also what a non-iOS host gets by default.
     motion: HarshyMotionSource? = harshySystemMotionSource()
@@ -76,6 +90,7 @@ public final class HarshyHeadlessTripRecorder {
     self.device = device
     self.trigger = trigger
     self.maxImuSamples = maxImuSamples
+    self.checkpointIntervalMs = checkpointIntervalMs.map { max(1_000, $0) }
     self.clock = clock
     self.motion = motion
     var clamped = capture
@@ -142,8 +157,25 @@ public final class HarshyHeadlessTripRecorder {
       guard !finished, throttle.accept(tMs) else { return }
       if let push = analyzer?.pushLocation(sample) {
         listener?.harshyRecorder(self, didPush: push)
+        checkpoint(at: tMs)
       }
     }
+  }
+
+  /// Sends a `didCheckpoint` with the session so far, on the recorder queue, without stopping the trip. Safe
+  /// from any thread. `completion` runs once the listener completes that checkpoint. Before `start()` and
+  /// after `stop()` there is no session to send, and `completion` runs at once on the calling thread.
+  public func checkpoint(completion: @escaping () -> Void = {}) {
+    stateLock.lock()
+    guard started, !stopped else {
+      stateLock.unlock()
+      completion()
+      return
+    }
+    queue.async { [self] in
+      checkpoint(at: clock.nowMs(), force: true, completion: completion)
+    }
+    stateLock.unlock()
   }
 
   /// Stops sampling, finalizes the session on the recorder queue, and releases the listener.
@@ -192,6 +224,30 @@ public final class HarshyHeadlessTripRecorder {
     )
     if let push = analyzer?.pushImu(sample) {
       listener?.harshyRecorder(self, didPush: push)
+      checkpoint(at: tMs)
+    }
+  }
+
+  private func checkpoint(at time: Int64, force: Bool = false, completion: (() -> Void)? = nil) {
+    guard let analyzer else {
+      completion?()
+      return
+    }
+    if !force {
+      guard let interval = checkpointIntervalMs else {
+        completion?()
+        return
+      }
+      if let lastCheckpointMs, time - lastCheckpointMs < interval {
+        completion?()
+        return
+      }
+    }
+    lastCheckpointMs = time
+    if let listener {
+      listener.harshyRecorder(self, didCheckpoint: analyzer.snapshot(endedAtMs: Double(time)), completion: completion ?? {})
+    } else {
+      completion?()
     }
   }
 
@@ -212,5 +268,15 @@ public final class HarshyHeadlessTripRecorder {
       listener?.harshyRecorder(self, didFinalize: current.finalize(endedAtMs: Double(clock.nowMs())))
     }
     listener = nil
+  }
+}
+
+public extension HarshyHeadlessTripRecorder.Listener {
+  func harshyRecorder(
+    _ recorder: HarshyHeadlessTripRecorder,
+    didCheckpoint session: HarshySessionExport,
+    completion: @escaping () -> Void
+  ) {
+    completion()
   }
 }

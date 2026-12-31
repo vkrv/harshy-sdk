@@ -313,6 +313,12 @@ public final class HarshyTripAnalyzer {
     flushImpact(endedAtMs)
     flushHandheld(endedAtMs)
     _ = closeSpeedingSpan(endedAtMs)
+    return snapshot(endedAtMs: endedAtMs)
+  }
+
+  /// A recovery snapshot without stopping or modifying the detector. In-flight detections are not
+  /// forced to completion; the host may preserve this partial session if the process terminates.
+  public func snapshot(endedAtMs: Double) -> HarshySessionExport {
     let road = harshyAssessRoad(
       location: location,
       imu: imu,
